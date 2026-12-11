@@ -4,6 +4,9 @@
 // モザイク 같은 말이 들어감) 그 물체의 그리기만 끕니다. 그림에 모자이크가 미리 그려져
 // 있으면 밑에 원본이 없으므로 없앨 수 없습니다.
 //
+// 끊김 방지(1.1): 한 번 본 물체는 기억해 두고(재질이 바뀌면 다시 봄), 검사는 여러 프레임에
+// 조금씩 나눠 합니다. 모든 컴포넌트가 아니라 UI 그림과 카메라에 붙은 것만 봅니다.
+//
 // 설정: BepInEx\config\gameloc_demosaic.txt (번역기 치트 창이 고칩니다. 2초마다 다시 읽음)
 //   enabled=1 / key=F8 / 찾을 단어 한 줄에 하나 / '-단어' 는 제외
 // 게임 안에서 F8(설정 가능)로 켜고 끕니다. 끄면 숨긴 것을 모두 되돌립니다.
@@ -83,7 +86,7 @@ namespace Gameloc.Demosaic
     {
         public const string Guid = "gameloc.demosaic";
         public const string PluginName = "Gameloc Demosaic";
-        public const string Version = "1.0.0";
+        public const string Version = "1.1.0";
 
         public static ManualLogSource Log;
 
@@ -104,6 +107,18 @@ namespace Gameloc.Demosaic
         static readonly List<Behaviour> hidBeh = new List<Behaviour>();
         static readonly HashSet<int> hidIds = new HashSet<int>();
         static readonly HashSet<string> notes = new HashSet<string>();
+        // 이미 보고 '모자이크 아님' 으로 판정한 것: 인스턴스 id → 재질 표식. 표식이 같으면 다시 안 봅니다.
+        static readonly Dictionary<int, int> seen = new Dictionary<int, int>();
+
+        // 나눠서 하는 검사: 0 쉼, 1 그리기 물체, 2 UI 그림
+        const int Budget = 1000;          // 한 프레임에 쓸 일의 양 (가벼운 확인 1, 새 물체 판정 10)
+        const float ScanGap = 0.5f;      // 한 바퀴 끝나고 다음 바퀴까지 쉬는 시간(초)
+        static int phase, qPos, qLen, found;
+#if IL2CPP
+        static Il2CppReferenceArray<UnityEngine.Object> qArr;
+#else
+        static UnityEngine.Object[] qArr;
+#endif
         static int logged;
 
         public static void Started()
@@ -163,6 +178,7 @@ namespace Gameloc.Demosaic
                 }
                 keys = ks.ToArray();
                 excludes = ex.ToArray();
+                seen.Clear();
                 if (!cfgLoaded) { cfgLoaded = true; cfgOn = on = en; }
                 else if (en != cfgOn) { cfgOn = en; SetOn(en, "설정 파일"); }
             }
@@ -177,7 +193,7 @@ namespace Gameloc.Demosaic
             if (value == on) return;
             on = value;
             if (!on) Restore();
-            else nextScan = 0;
+            else { seen.Clear(); phase = 0; nextScan = 0; }
             Log.LogInfo("모자이크 제거 " + (on ? "켜짐" : "꺼짐") + " (" + why + ")");
         }
 
@@ -198,12 +214,8 @@ namespace Gameloc.Demosaic
             }
             if (!on) return;
             Enforce();
-            if (now >= nextScan)
-            {
-                nextScan = now + 0.5f;
-                try { Scan(); }
-                catch (Exception e) { Note("scan", "검사 중 오류: " + e.Message); }
-            }
+            try { Work(now); }
+            catch (Exception e) { phase = 0; nextScan = now + ScanGap; Note("scan", "검사 중 오류: " + e.Message); }
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -211,9 +223,8 @@ namespace Gameloc.Demosaic
 
         // ── 찾기 ──────────────────────────────────────────────────────────────
 #if IL2CPP
-        static List<T> Find<T>() where T : UnityEngine.Object
+        static Il2CppReferenceArray<UnityEngine.Object> FindRaw<T>() where T : UnityEngine.Object
         {
-            var list = new List<T>();
             Il2CppReferenceArray<UnityEngine.Object> arr = null;
             var t = Il2CppType.Of<T>();
             try { arr = UnityEngine.Object.FindObjectsOfType(t); } catch { }
@@ -221,15 +232,12 @@ namespace Gameloc.Demosaic
             {
                 try { arr = Resources.FindObjectsOfTypeAll(t); } catch { }
             }
-            if (arr == null) return list;
-            for (int i = 0; i < arr.Length; i++)
-            {
-                var o = arr[i];
-                if (o == null) continue;
-                var c = o.TryCast<T>();
-                if (c != null) list.Add(c);
-            }
-            return list;
+            return arr;
+        }
+
+        static Il2CppReferenceArray<Component> CameraParts(Camera cam)
+        {
+            return cam.GetComponents(Il2CppType.Of<Behaviour>());
         }
 
         static T As<T>(UnityEngine.Object o) where T : UnityEngine.Object
@@ -242,22 +250,20 @@ namespace Gameloc.Demosaic
             try { return c.GetIl2CppType().Name; } catch { return ""; }
         }
 #else
-        static List<T> Find<T>() where T : UnityEngine.Object
+        static UnityEngine.Object[] FindRaw<T>() where T : UnityEngine.Object
         {
-            var list = new List<T>();
             UnityEngine.Object[] arr = null;
             try { arr = UnityEngine.Object.FindObjectsOfType(typeof(T)); } catch { }
             if (arr == null)
             {
                 try { arr = Resources.FindObjectsOfTypeAll(typeof(T)); } catch { }
             }
-            if (arr == null) return list;
-            foreach (var o in arr)
-            {
-                var c = o as T;
-                if (c != null) list.Add(c);
-            }
-            return list;
+            return arr;
+        }
+
+        static Component[] CameraParts(Camera cam)
+        {
+            return cam.GetComponents(typeof(Behaviour));
         }
 
         static T As<T>(UnityEngine.Object o) where T : UnityEngine.Object
@@ -362,10 +368,8 @@ namespace Gameloc.Demosaic
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static string GraphicReason(Behaviour b)
+        static string GraphicReason(UnityEngine.UI.Graphic g)
         {
-            var g = As<UnityEngine.UI.Graphic>(b);
-            if (g == null) return null;
             var own = new List<string>();
             try { MatNames(g.material, own); } catch { }
             try { own.Add(SafeName(g.mainTexture)); } catch { }
@@ -395,47 +399,160 @@ namespace Gameloc.Demosaic
         }
 
         // ── 숨기기 · 되돌리기 ─────────────────────────────────────────────────
-        static void Scan()
+        static void Work(float now)
         {
             if (keys.Length == 0) return;
-            int found = 0;
-            foreach (var r in Find<Renderer>())
+            if (phase == 0)
             {
-                int id;
-                try { if (!r.enabled) continue; id = r.GetInstanceID(); } catch { continue; }
-                if (hidIds.Contains(id)) continue;
-                var why = RendererReason(r);
-                if (why == null) continue;
-                try { r.enabled = false; } catch { continue; }
-                hidIds.Add(id);
-                hidRen.Add(r);
-                found++;
-                Hid(why);
+                if (now < nextScan) return;
+                if (seen.Count > 200000) seen.Clear();
+                found = 0;
+                CheckCameras();
+                Load(1);
             }
-            foreach (var b in Find<Behaviour>())
+            int budget = Budget;
+            while (budget > 0 && phase != 0)
             {
-                int id;
-                try { if (!b.enabled) continue; id = b.GetInstanceID(); } catch { continue; }
-                if (hidIds.Contains(id)) continue;
-                string why = null;
-                if (!uiBroken)
+                if (qArr == null || qPos >= qLen)
                 {
-                    try { why = GraphicReason(b); }
+                    if (phase == 1 && !uiBroken) { Load(2); continue; }
+                    phase = 0;
+                    qArr = null;
+                    nextScan = now + ScanGap;
+                    if (found > 0) Log.LogInfo("모자이크로 보이는 것 " + found + "개를 숨겼습니다 (지금까지 " + hidIds.Count + "개).");
+                    return;
+                }
+                var o = qArr[qPos++];
+                if (o == null) { budget--; continue; }
+                if (phase == 1) budget -= CheckRenderer(o);
+                else
+                {
+                    try { budget -= CheckGraphic(o); }
                     catch (Exception e)
                     {
                         uiBroken = true;
+                        qArr = null;
                         Log.LogInfo("UI 그림 검사는 이 게임에서 쓸 수 없어 건너뜁니다: " + e.GetType().Name);
                     }
                 }
-                if (why == null) why = CameraReason(b);
-                if (why == null) continue;
-                try { b.enabled = false; } catch { continue; }
-                hidIds.Add(id);
-                hidBeh.Add(b);
-                found++;
-                Hid(why);
             }
-            if (found > 0) Log.LogInfo("모자이크로 보이는 것 " + found + "개를 숨겼습니다 (지금까지 " + hidIds.Count + "개).");
+        }
+
+        static void Load(int which)
+        {
+            phase = which;
+            qPos = 0;
+            qArr = null;
+            if (which == 1) qArr = FindRaw<Renderer>();
+            else
+            {
+                try { qArr = FindGraphics(); }
+                catch (Exception e)
+                {
+                    uiBroken = true;
+                    Log.LogInfo("UI 그림 검사는 이 게임에서 쓸 수 없어 건너뜁니다: " + e.GetType().Name);
+                }
+            }
+            qLen = qArr == null ? 0 : qArr.Length;
+        }
+
+#if IL2CPP
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static Il2CppReferenceArray<UnityEngine.Object> FindGraphics() { return FindRaw<UnityEngine.UI.Graphic>(); }
+#else
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static UnityEngine.Object[] FindGraphics() { return FindRaw<UnityEngine.UI.Graphic>(); }
+#endif
+
+        static int Id(UnityEngine.Object o)
+        {
+            try { return o == null ? 0 : o.GetInstanceID(); } catch { return 0; }
+        }
+
+        // 가벼운 확인은 1, 새로 판정하면 10 을 씁니다.
+        static int CheckRenderer(UnityEngine.Object o)
+        {
+            Renderer r;
+            int id;
+            try
+            {
+                r = As<Renderer>(o);
+                if (r == null || !r.enabled) return 1;
+                id = r.GetInstanceID();
+            }
+            catch { return 1; }
+            if (hidIds.Contains(id)) return 1;
+            int sig;
+            try { sig = Id(r.sharedMaterial); } catch { sig = 0; }
+            int old;
+            if (seen.TryGetValue(id, out old) && old == sig) return 1;
+            seen[id] = sig;
+            var why = RendererReason(r);
+            if (why == null) return 10;
+            try { r.enabled = false; } catch { return 10; }
+            seen.Remove(id);
+            hidIds.Add(id);
+            hidRen.Add(r);
+            found++;
+            Hid(why);
+            return 10;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static int CheckGraphic(UnityEngine.Object o)
+        {
+            var g = As<UnityEngine.UI.Graphic>(o);
+            int id;
+            try
+            {
+                if (g == null || !g.enabled) return 1;
+                id = g.GetInstanceID();
+            }
+            catch { return 1; }
+            if (hidIds.Contains(id)) return 1;
+            int sig = 0;
+            try { sig = Id(g.material) * 31 + Id(g.mainTexture); } catch { }
+            int old;
+            if (seen.TryGetValue(id, out old) && old == sig) return 1;
+            seen[id] = sig;
+            var why = GraphicReason(g);
+            if (why == null) return 10;
+            try { g.enabled = false; } catch { return 10; }
+            seen.Remove(id);
+            hidIds.Add(id);
+            hidBeh.Add(g);
+            found++;
+            Hid(why);
+            return 10;
+        }
+
+        // 카메라에 붙은 화면 효과(모자이크 셰이더 등). 카메라는 몇 개 안 되어 바퀴마다 다 봅니다.
+        static void CheckCameras()
+        {
+            try
+            {
+                foreach (var cam in Camera.allCameras)
+                {
+                    if (cam == null) continue;
+                    var parts = CameraParts(cam);
+                    if (parts == null) continue;
+                    for (int i = 0; i < parts.Length; i++)
+                    {
+                        var b = As<Behaviour>(parts[i]);
+                        int id;
+                        try { if (b == null || !b.enabled) continue; id = b.GetInstanceID(); } catch { continue; }
+                        if (hidIds.Contains(id) || seen.ContainsKey(id)) continue;
+                        var why = CameraReason(b);
+                        if (why == null) { seen[id] = 0; continue; }
+                        try { b.enabled = false; } catch { continue; }
+                        hidIds.Add(id);
+                        hidBeh.Add(b);
+                        found++;
+                        Hid(why);
+                    }
+                }
+            }
+            catch (Exception e) { Note("cam", "카메라 검사 중 오류: " + e.Message); }
         }
 
         static void Hid(string why)
@@ -477,6 +594,9 @@ namespace Gameloc.Demosaic
             hidRen.Clear();
             hidBeh.Clear();
             hidIds.Clear();
+            seen.Clear();
+            phase = 0;
+            qArr = null;
             if (n > 0) Log.LogInfo("숨겼던 " + n + "개를 되돌렸습니다.");
         }
 
