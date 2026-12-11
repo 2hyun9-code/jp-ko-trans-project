@@ -1,21 +1,21 @@
-# Translated game output / cache -- these contain copyrighted game content
-# and must never be committed.
-*_KO/
-*_translations.json
-*_log.txt
-_translation_review.json
-
-# Python build artifacts
-src/build/
-src/dist/
+# 파이썬이 만드는 임시 파일
 __pycache__/
 *.pyc
-.pytest_cache/
 
-# Leftover PyInstaller onefile temp extraction folders (see the "Failed to
-# remove temporary directory" warning after a force-killed run)
-_MEI*/
+# 빌드 결과 (build_exe.ps1 은 %LOCALAPPDATA%\GamelocBuild 에서 만들지만, 혹시 여기 생기면)
+build/
+dist/
+*.spec
 
-# Built executable -- rebuild from source (see README) or attach as a
-# GitHub Release asset instead of committing a 30+ MB binary.
-*.exe
+# 게임에서 꺼낸 Unity·게임 DLL (모자이크 제거 플러그인 빌드용). 남의 파일이라 저장소에는 올리지 않습니다.
+# 빌드하려면 demosaic\build_demosaic.ps1 머리말대로 각자 게임에서 복사해 넣습니다.
+demosaic/refs/
+
+# 저장 도중 쓰는 임시 파일
+*.saving
+
+# 편집기·OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
